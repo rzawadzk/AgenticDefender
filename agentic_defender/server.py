@@ -38,7 +38,11 @@ from pydantic import BaseModel, Field
 from .engine import DefenderEngine
 from .event_bus import SecurityEvent, Severity
 from .metrics import metrics, record_event
-from .security import RateLimitMiddleware, SecurityHeadersMiddleware
+from .security import (
+    BodySizeLimitMiddleware,
+    RateLimitMiddleware,
+    SecurityHeadersMiddleware,
+)
 
 # Ensure built-in plugins register on import
 import agentic_defender.modules  # noqa: F401
@@ -160,6 +164,39 @@ def require_api_key(
         )
 
 
+def require_metrics_key(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_security),
+) -> None:
+    """Gate /metrics behind DEFENDER_METRICS_KEY (falls back to DEFENDER_API_KEY).
+
+    Either key works — the metrics key exists so you can give Prometheus a
+    scoped credential that can ONLY scrape metrics and can be rotated without
+    disrupting the main API. If neither env var is set, metrics stays open
+    (backwards-compatible default).
+    """
+    metrics_key = os.environ.get("DEFENDER_METRICS_KEY")
+    api_key = os.environ.get("DEFENDER_API_KEY")
+    if not metrics_key and not api_key:
+        return  # fully open — dev mode
+    presented = credentials.credentials if credentials else None
+    if presented and presented in {k for k in (metrics_key, api_key) if k}:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Metrics endpoint requires a valid key",
+    )
+
+
+def _actor_from(credentials: HTTPAuthorizationCredentials | None) -> str:
+    """Stable short hash of the bearer token for audit entries."""
+    import hashlib
+    if not credentials or not credentials.credentials:
+        return "anonymous"
+    return "token:" + hashlib.sha256(
+        credentials.credentials.encode("utf-8")
+    ).hexdigest()[:12]
+
+
 # ──────────────────────────── App factory ────────────────────────────
 
 def create_app(config: dict[str, Any] | None = None) -> FastAPI:
@@ -181,16 +218,25 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
             app.state.ready = False
             await engine.stop()
 
+    docs_enabled = os.environ.get("DEFENDER_ENABLE_DOCS") == "1"
     app = FastAPI(
         title="AgenticDefender",
         description="Autonomous AI security defender — HTTP control plane",
         version="0.1.0",
         lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
 
     # Middleware is applied in reverse order of add_middleware calls; outermost
-    # last. We want security headers on every response (including static + 429s),
-    # so add it last.
+    # last. We want security headers on every response (including static + 429s
+    # and 413s), so add it last.
+    try:
+        max_body = int(os.environ.get("DEFENDER_MAX_BODY_BYTES", "1048576"))
+    except ValueError:
+        max_body = 1_048_576
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=max_body)
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(
         SecurityHeadersMiddleware,
@@ -243,6 +289,7 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
         "/metrics",
         response_class=PlainTextResponse,
         tags=["health"],
+        dependencies=[Depends(require_metrics_key)],
     )
     async def metrics_endpoint() -> str:
         metrics.set_gauge("defender_active_plugins", len(engine.active_plugins))
@@ -306,6 +353,7 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
         n: int = 50,
         severity: Severity | None = None,
         format: str = "json",
+        credentials: HTTPAuthorizationCredentials | None = Depends(_security),
     ) -> Any:
         events = engine.bus.get_recent_events(n=n, severity=severity)
         rows = [
@@ -321,6 +369,16 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
         ]
         if format == "csv":
             text = _rows_to_csv(rows, ["timestamp", "severity", "event_type", "source", "id", "data"])
+            await _audit(
+                actor=_actor_from(credentials),
+                action="export.events_csv",
+                path="/v1/events/recent",
+                details={
+                    "n": n,
+                    "severity": severity.value if severity else None,
+                    "row_count": len(rows),
+                },
+            )
             return _csv_response(text, "events.csv")
         return rows
 
@@ -356,6 +414,40 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
             "sigma_matches_recent": sigma_recent,
             "responses_recent": responses_recent,
         }
+
+    @app.get(
+        "/v1/audit",
+        dependencies=[Depends(require_api_key)],
+        tags=["admin"],
+    )
+    async def list_audit(
+        action: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 500))
+        p = _persistence()
+        if p is None:
+            return []
+        try:
+            rows = await p.storage.list_audit(action=action, limit=limit)
+        except Exception as e:
+            logger.warning("list_audit failed: %s", e)
+            return []
+        import json as _json
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                details = _json.loads(r.get("details_json") or "{}")
+            except Exception:
+                details = {}
+            out.append({
+                "id": r.get("id"),
+                "timestamp": r.get("timestamp"),
+                "actor": r.get("actor"),
+                "action": r.get("action"),
+                "path": r.get("path"),
+                "details": details,
+            })
+        return out
 
     # ───────── Rules + MITRE coverage ─────────
 
@@ -517,6 +609,18 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
             (p for p in engine.active_plugins if p.name == "persistence"), None
         )
 
+    async def _audit(actor: str, action: str, path: str, details: dict[str, Any]) -> None:
+        """Best-effort audit log write — never blocks a request on failure."""
+        p = _persistence()
+        if p is None:
+            logger.info("audit[no-persist]: actor=%s action=%s path=%s details=%s",
+                        actor, action, path, details)
+            return
+        try:
+            await p.storage.record_audit(actor, action, path, details)
+        except Exception as e:
+            logger.warning("audit write failed: %s", e)
+
     @app.get(
         "/v1/incidents",
         dependencies=[Depends(require_api_key)],
@@ -530,6 +634,7 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
         limit: int = 50,
         offset: int = 0,
         format: str = "json",
+        credentials: HTTPAuthorizationCredentials | None = Depends(_security),
     ) -> Any:
         # Clamp pagination to safe bounds
         limit = max(1, min(int(limit), 200))
@@ -565,6 +670,19 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
                 items,
                 ["id", "status", "severity", "risk_score", "source",
                  "first_seen", "last_seen", "notes"],
+            )
+            await _audit(
+                actor=_actor_from(credentials),
+                action="export.incidents_csv",
+                path="/v1/incidents",
+                details={
+                    "status": status_arg,
+                    "q": q,
+                    "min_score": min_score,
+                    "since": since,
+                    "row_count": len(items),
+                    "total_matching": total,
+                },
             )
             return _csv_response(text, "incidents.csv")
         return {

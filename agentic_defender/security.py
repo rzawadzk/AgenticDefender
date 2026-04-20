@@ -69,6 +69,78 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+# ─────────────────────── Body size limit ───────────────────────
+
+class BodySizeLimitMiddleware(BaseHTTPMiddleware):
+    """Reject requests whose body exceeds `max_bytes`.
+
+    Enforcement is two-phase:
+      1) Fast reject via the `Content-Length` header when the client supplied it.
+      2) Streaming enforcement — wraps `receive()` so chunked / unknown-length
+         bodies can't sneak past by omitting the header.
+
+    Applies only to methods that carry a body (POST/PUT/PATCH). GET/HEAD/etc.
+    short-circuit to avoid any overhead.
+    """
+
+    def __init__(self, app: ASGIApp, max_bytes: int = 1_048_576) -> None:
+        super().__init__(app)
+        self.max_bytes = int(max_bytes)
+
+    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        if request.method.upper() not in {"POST", "PUT", "PATCH"}:
+            return await call_next(request)
+
+        # Fast path: trust a present Content-Length.
+        cl = request.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > self.max_bytes:
+                    return _too_large(self.max_bytes)
+            except ValueError:
+                return JSONResponse(
+                    {"detail": "Invalid Content-Length"}, status_code=400
+                )
+
+        # Slow path: wrap `receive` to count actual bytes as they arrive.
+        received = 0
+        original_receive = request.receive
+        limit = self.max_bytes
+
+        async def limited_receive():
+            nonlocal received
+            message = await original_receive()
+            if message.get("type") == "http.request":
+                body = message.get("body", b"") or b""
+                received += len(body)
+                if received > limit:
+                    # Signal end-of-body and let the handler see truncated input.
+                    # We still need to emit a response ourselves below; callers
+                    # that read the body will get fewer bytes, but we replace
+                    # the response before handlers return anyway.
+                    raise _OverSizeError()
+            return message
+
+        # We can't easily short-circuit Starlette's pipeline mid-read, so we
+        # run call_next with a wrapped receive and turn the sentinel into a 413.
+        request._receive = limited_receive  # type: ignore[attr-defined]
+        try:
+            return await call_next(request)
+        except _OverSizeError:
+            return _too_large(self.max_bytes)
+
+
+class _OverSizeError(Exception):
+    pass
+
+
+def _too_large(limit: int) -> JSONResponse:
+    return JSONResponse(
+        {"detail": "Request body too large", "max_bytes": limit},
+        status_code=413,
+    )
+
+
 # ─────────────────────── Rate limiting ───────────────────────
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

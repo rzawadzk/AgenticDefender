@@ -77,6 +77,20 @@ class Storage(ABC):
     @abstractmethod
     async def count_events(self) -> int: ...
 
+    @abstractmethod
+    async def record_audit(
+        self,
+        actor: str,
+        action: str,
+        path: str,
+        details: dict[str, Any] | None = None,
+    ) -> None: ...
+
+    @abstractmethod
+    async def list_audit(
+        self, action: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]: ...
+
 
 # ──────────────────────────────── SQLite impl ────────────────────────────────
 
@@ -92,6 +106,17 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
 CREATE INDEX IF NOT EXISTS idx_events_severity ON events(severity);
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    path TEXT NOT NULL,
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
 
 CREATE TABLE IF NOT EXISTS incidents (
     id TEXT PRIMARY KEY,
@@ -289,3 +314,46 @@ class SQLiteStorage(Storage):
         row = await cursor.fetchone()
         await cursor.close()
         return int(row[0]) if row else 0
+
+    # ── Audit log ──────────────────────────────────────────────────────
+
+    async def record_audit(
+        self,
+        actor: str,
+        action: str,
+        path: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        from datetime import datetime, timezone
+        db = self._require()
+        await db.execute(
+            "INSERT INTO audit_log (timestamp, actor, action, path, details_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                actor[:200],
+                action[:100],
+                path[:500],
+                json.dumps(details or {}, default=str),
+            ),
+        )
+        await db.commit()
+
+    async def list_audit(
+        self, action: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        db = self._require()
+        if action:
+            cursor = await db.execute(
+                "SELECT * FROM audit_log WHERE action = ? "
+                "ORDER BY timestamp DESC LIMIT ?",
+                (action, int(limit)),
+            )
+        else:
+            cursor = await db.execute(
+                "SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT ?",
+                (int(limit),),
+            )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [dict(r) for r in rows]
