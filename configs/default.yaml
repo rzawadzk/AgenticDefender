@@ -1,0 +1,49 @@
+# AgenticDefender configuration
+logging:
+  level: INFO
+  format: json   # json or text
+
+plugins:
+  threat_hunter:
+    enabled: true
+
+  threat_analyser:
+    enabled: true
+    correlation_window_seconds: 300
+    score_threshold: 50
+
+  anomaly_detector:
+    enabled: true
+    window_seconds: 120
+    rate_threshold: 10
+
+  incident_responder:
+    enabled: true
+    dry_run: true             # set false ONLY after tuning
+    auto_respond_threshold: 70
+
+  recovery_manager:
+    enabled: true
+    auto_recover_minutes: 60
+
+  persistence:
+    enabled: true
+    db_path: defender.db
+
+  # ── External integrations — disabled by default ──
+  slack_notifier:
+    enabled: false
+    webhook_url: ""           # or set SLACK_WEBHOOK_URL env var
+    min_severity: high
+
+  syslog_collector:
+    enabled: false
+    host: 0.0.0.0
+    port: 5514
+
+  file_tail_collector:
+    enabled: false
+    path: /var/log/auth.log
+
+  siem_forwarder:
+    enabled: false

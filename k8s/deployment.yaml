@@ -1,0 +1,68 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentic-defender
+  namespace: agentic-defender
+  labels: { app: agentic-defender }
+spec:
+  replicas: 1   # SQLite is single-writer; scale horizontally once Postgres plugin lands
+  strategy:
+    type: Recreate   # so the PVC remains attached cleanly
+  selector:
+    matchLabels: { app: agentic-defender }
+  template:
+    metadata:
+      labels: { app: agentic-defender }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      containers:
+      - name: defender
+        image: agentic-defender:0.1.0
+        imagePullPolicy: IfNotPresent
+        ports:
+        - { name: http,    containerPort: 8080,  protocol: TCP }
+        - { name: syslog,  containerPort: 5514,  protocol: UDP }
+        env:
+        - name: LOG_LEVEL
+          value: INFO
+        - name: LOG_FORMAT
+          value: json
+        - name: DEFENDER_API_KEY
+          valueFrom:
+            secretKeyRef: { name: defender-secrets, key: api_key }
+        - name: SLACK_WEBHOOK_URL
+          valueFrom:
+            secretKeyRef: { name: defender-secrets, key: slack_webhook_url }
+        - name: DEFENDER_DB_PATH
+          value: /data/defender.db
+        volumeMounts:
+        - { name: config, mountPath: /app/configs, readOnly: true }
+        - { name: data,   mountPath: /data }
+        livenessProbe:
+          httpGet: { path: /healthz, port: http }
+          initialDelaySeconds: 10
+          periodSeconds: 30
+        readinessProbe:
+          httpGet: { path: /readyz, port: http }
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          requests: { cpu: "250m", memory: "512Mi" }
+          limits:   { cpu: "2",    memory: "2Gi" }
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+      volumes:
+      - name: config
+        configMap: { name: defender-config }
+      - name: data
+        persistentVolumeClaim: { claimName: defender-data }

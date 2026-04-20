@@ -1,0 +1,16 @@
+title: Curl Piped to Shell
+id: 8b9c9f0e-1111-4a11-a111-000000000002
+status: stable
+description: Detects download-and-execute via curl|bash — classic drive-by initial access.
+tags:
+  - attack.initial_access
+  - attack.t1105
+  - attack.execution
+logsource:
+  product: linux
+  category: shell
+detection:
+  selection:
+    raw|re: 'curl\s+(?:-\w+\s+)*https?://\S+\s*\|\s*(?:bash|sh|zsh)'
+  condition: selection
+level: high

@@ -1,0 +1,18 @@
+title: Failed SSH Authentication
+id: 8b9c9f0e-1111-4a11-a111-000000000005
+status: stable
+description: Baseline signal for SSH brute force; correlation happens in the analyser.
+tags:
+  - attack.credential_access
+  - attack.t1110.001
+logsource:
+  product: linux
+  service: sshd
+detection:
+  selection:
+    raw|contains:
+      - 'Failed password'
+      - 'authentication failure'
+      - 'Invalid user'
+  condition: selection
+level: low

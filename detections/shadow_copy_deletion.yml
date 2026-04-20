@@ -1,0 +1,22 @@
+title: Volume Shadow Copy Deletion
+id: 8b9c9f0e-1111-4a11-a111-000000000004
+status: stable
+description: Ransomware precursor — attackers delete shadow copies to prevent easy recovery.
+tags:
+  - attack.impact
+  - attack.t1490
+logsource:
+  product: windows
+detection:
+  vssadmin:
+    raw|contains|all:
+      - 'vssadmin'
+      - 'delete'
+      - 'shadows'
+  wmic:
+    raw|contains|all:
+      - 'wmic'
+      - 'shadowcopy'
+      - 'delete'
+  condition: vssadmin or wmic
+level: critical

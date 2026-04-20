@@ -1,0 +1,7 @@
+pyyaml>=6.0
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.6
+aiosqlite>=0.20
+aiohttp>=3.9
+python-json-logger>=2.0

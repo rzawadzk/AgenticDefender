@@ -1,0 +1,23 @@
+title: Encoded PowerShell Execution
+id: 8b9c9f0e-1111-4a11-a111-000000000001
+status: stable
+description: Detects suspicious use of -EncodedCommand on PowerShell, commonly used to hide payloads.
+author: AgenticDefender
+date: 2026/01/01
+tags:
+  - attack.execution
+  - attack.t1059.001
+  - attack.defense_evasion
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection:
+    raw|contains:
+      - '-EncodedCommand'
+      - '-enc '
+      - 'powershell.*-e '
+  condition: selection
+falsepositives:
+  - Legitimate admin automation that intentionally base64-encodes
+level: high
