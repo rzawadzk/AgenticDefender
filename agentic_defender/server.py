@@ -47,6 +47,7 @@ import agentic_defender.plugins.notifier_slack  # noqa: F401
 import agentic_defender.plugins.collector_syslog  # noqa: F401
 import agentic_defender.plugins.collector_file  # noqa: F401
 import agentic_defender.plugins.sigma_hunter  # noqa: F401
+import agentic_defender.plugins.llm_triage  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -650,6 +651,22 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
             and e.data.get("incident_id") == incident_id
         ][:20]
 
+        # LLM triage decisions (dry-run tool choices from the agentic layer)
+        llm_decisions = [
+            {
+                "rationale": e.data.get("rationale", ""),
+                "tool_calls": e.data.get("tool_calls", []),
+                "results": e.data.get("results", []),
+                "rejected": e.data.get("rejected", []),
+                "stop_reason": e.data.get("stop_reason", ""),
+                "truncated": e.data.get("truncated", False),
+                "timestamp": e.timestamp.isoformat(),
+            }
+            for e in bus_recent
+            if e.event_type == "llm.triage_completed"
+            and e.data.get("incident_id") == incident_id
+        ][:10]
+
         return {
             "incident": _normalise_incident(row),
             "data": inc_data,
@@ -657,6 +674,7 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
             "related_events": related,
             "sigma_matches": sigma_matches,
             "responses_fired": responses_fired,
+            "llm_decisions": llm_decisions,
         }
 
     @app.post(

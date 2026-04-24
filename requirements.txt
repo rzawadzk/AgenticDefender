@@ -5,3 +5,7 @@ pydantic>=2.6
 aiosqlite>=0.20
 aiohttp>=3.9
 python-json-logger>=2.0
+# Optional: LLM-powered triage via AnthropicProvider. MockProvider works
+# without this dep, so it's commented out by default — install if you
+# plan to run the llm_triage plugin with provider=anthropic.
+# anthropic>=0.34

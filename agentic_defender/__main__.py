@@ -21,6 +21,7 @@ import agentic_defender.plugins.notifier_slack  # noqa: F401
 import agentic_defender.plugins.collector_syslog  # noqa: F401
 import agentic_defender.plugins.collector_file  # noqa: F401
 import agentic_defender.plugins.sigma_hunter  # noqa: F401
+import agentic_defender.plugins.llm_triage  # noqa: F401
 
 
 def load_config(path: str | None) -> dict:
