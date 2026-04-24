@@ -11,7 +11,9 @@ import logging
 import signal
 from typing import Any
 
+from .backends import make_event_bus
 from .event_bus import EventBus, SecurityEvent, Severity
+from .event_bus_redis import RedisStreamsEventBus
 from .plugin import DefenderPlugin, PluginRegistry, registry as global_registry
 
 logger = logging.getLogger(__name__)
@@ -24,9 +26,15 @@ class DefenderEngine:
         self,
         config: dict[str, Any] | None = None,
         plugin_registry: PluginRegistry | None = None,
+        bus: EventBus | None = None,
     ) -> None:
         self.config = config or {}
-        self.bus = EventBus()
+        # Bus selection: explicit > config > env > default in-memory
+        if bus is not None:
+            self.bus = bus
+        else:
+            bus_cfg = (self.config.get("event_bus") or {})
+            self.bus = make_event_bus(bus_cfg)
         self._registry = plugin_registry or global_registry
         self._active_plugins: list[DefenderPlugin] = []
         self._running = False
@@ -56,6 +64,9 @@ class DefenderEngine:
     async def start(self) -> None:
         """Boot the engine — initialize plugins and begin the run loop."""
         logger.info("=== AgenticDefender Engine starting ===")
+        # Start bus backends that need a lifecycle (e.g. Redis consumer loop)
+        if isinstance(self.bus, RedisStreamsEventBus):
+            await self.bus.start()
         await self._init_plugins()
 
         phase_summary = {}
@@ -94,6 +105,8 @@ class DefenderEngine:
         for task in self._tasks:
             task.cancel()
         await self._shutdown_plugins()
+        if isinstance(self.bus, RedisStreamsEventBus):
+            await self.bus.stop()
         logger.info("Engine stopped.")
 
     async def ingest(self, event: SecurityEvent) -> None:
