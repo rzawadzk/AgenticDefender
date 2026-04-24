@@ -15,6 +15,15 @@ import aiohttp
 
 from ..event_bus import SecurityEvent, Severity
 from ..plugin import DefenderPlugin, PluginPhase, registry
+from ..retry import DEFAULT_RETRY_EXCEPTIONS, run_with_retry
+
+
+class SlackTransientError(Exception):
+    """Raised on retryable Slack responses (5xx, 429)."""
+
+
+# Slack-specific retryables: network errors PLUS 5xx / 429 surfaced below
+_SLACK_RETRY_ON = DEFAULT_RETRY_EXCEPTIONS + (SlackTransientError,)
 
 
 _SEVERITY_ORDER = {
@@ -74,13 +83,34 @@ class SlackNotifier(DefenderPlugin):
             return
 
         payload = self._build_payload(event)
-        try:
-            async with self._session.post(self._webhook, json=payload, timeout=5) as resp:
-                if resp.status >= 400:
-                    body = await resp.text()
-                    self.logger.error("Slack post failed %d: %s", resp.status, body[:200])
-        except Exception as e:
-            self.logger.error("Slack post exception: %s", e)
+        # Let tenacity handle transient failures with exponential backoff.
+        # If we still can't deliver after N attempts, re-raise so the
+        # EventBus routes the failed invocation into the DLQ — silently
+        # dropping a high-severity alert is unacceptable for a SOC tool.
+        await run_with_retry(
+            self._post_once,
+            payload,
+            retry_on=_SLACK_RETRY_ON,
+        )
+
+    async def _post_once(self, payload: dict[str, Any]) -> None:
+        """Single POST attempt. Raises SlackTransientError on 5xx/429."""
+        assert self._session is not None  # narrowed by caller
+        async with self._session.post(
+            self._webhook, json=payload, timeout=5
+        ) as resp:
+            if resp.status == 429 or 500 <= resp.status < 600:
+                body = await resp.text()
+                raise SlackTransientError(
+                    f"Slack responded {resp.status}: {body[:200]}"
+                )
+            if resp.status >= 400:
+                # 4xx (other than 429) is a caller bug — no retry, but
+                # still raise so the DLQ surfaces it to operators.
+                body = await resp.text()
+                raise RuntimeError(
+                    f"Slack rejected webhook ({resp.status}): {body[:200]}"
+                )
 
     def _build_payload(self, event: SecurityEvent) -> dict[str, Any]:
         color = _SEVERITY_COLOR.get(event.severity, "#888888")

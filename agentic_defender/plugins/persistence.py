@@ -26,6 +26,11 @@ class PersistencePlugin(DefenderPlugin):
 
         # Capture everything
         self.bus.subscribe_all(self.handle_event)
+
+        # Become the bus's DLQ sink so handler failures land durably here
+        # instead of being silently dropped.
+        self.bus.attach_dlq(self._storage)
+
         self.logger.info("Persisting events and incidents to %s", db_path)
 
     async def teardown(self) -> None:

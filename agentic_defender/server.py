@@ -9,6 +9,9 @@ Provides:
   - GET  /v1/plugins         list active plugins
   - GET  /v1/events/recent   recent events from the event log
   - POST /v1/incidents/{id}/resolve  close an incident (triggers recovery)
+  - GET  /v1/dlq             list failed handler invocations
+  - POST /v1/dlq/{id}/replay re-dispatch a DLQ event
+  - POST /v1/dlq/{id}/discard mark a DLQ entry as won't-fix
   - POST /v1/simulate        inject a synthetic event (debugging)
 
 Auth: optional Bearer token via `DEFENDER_API_KEY` env var. Health/metrics
@@ -658,6 +661,101 @@ def create_app(config: dict[str, Any] | None = None) -> FastAPI:
             "sigma_matches": sigma_matches,
             "responses_fired": responses_fired,
         }
+
+    # ───────── Dead-letter queue ─────────
+
+    def _dlq_source():
+        """Prefer the durable (Storage) DLQ; fall back to the in-memory one."""
+        p = _persistence()
+        if p is not None:
+            return p.storage
+        # Bus's in-memory DLQ (attached by the persistence plugin, or None)
+        return getattr(engine.bus, "_dlq_sink", None)
+
+    @app.get(
+        "/v1/dlq",
+        dependencies=[Depends(require_api_key)],
+        tags=["admin"],
+    )
+    async def list_dlq(
+        status: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        limit = max(1, min(int(limit), 500))
+        src = _dlq_source()
+        if src is None:
+            return {"items": [], "total": 0}
+        try:
+            items = await src.list_dlq(status=status, limit=limit)
+            total = await src.count_dlq(status=status)
+        except Exception as e:
+            logger.warning("list_dlq failed: %s", e)
+            return {"items": [], "total": 0}
+        return {"items": items, "total": total}
+
+    @app.get(
+        "/v1/dlq/{entry_id}",
+        dependencies=[Depends(require_api_key)],
+        tags=["admin"],
+    )
+    async def get_dlq_entry(entry_id: str) -> dict[str, Any]:
+        src = _dlq_source()
+        if src is None:
+            raise HTTPException(status_code=503, detail="DLQ not available")
+        row = await src.get_dlq(entry_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="DLQ entry not found")
+        return row
+
+    @app.post(
+        "/v1/dlq/{entry_id}/replay",
+        dependencies=[Depends(require_api_key)],
+        tags=["admin"],
+    )
+    async def replay_dlq_entry(entry_id: str) -> dict[str, Any]:
+        """Re-publish the original event so handlers get another shot.
+
+        Note: we can't target a single failed handler — the bus fans the
+        event to all subscribers on replay. That's usually what you want
+        (the downstream that was broken is now fixed), but it does mean
+        handlers that already succeeded the first time will run again.
+        """
+        src = _dlq_source()
+        if src is None:
+            raise HTTPException(status_code=503, detail="DLQ not available")
+        row = await src.get_dlq(entry_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="DLQ entry not found")
+        if row.get("status") != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Entry is {row.get('status')}, not pending",
+            )
+
+        from .dlq import DLQEntry
+
+        try:
+            event = DLQEntry.event_from_dict(row["event"])
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Malformed event: {e}")
+
+        await engine.ingest(event)
+        await src.update_dlq_status(entry_id, "replayed")
+        return {"status": "replayed", "entry_id": entry_id, "event_id": event.id}
+
+    @app.post(
+        "/v1/dlq/{entry_id}/discard",
+        dependencies=[Depends(require_api_key)],
+        tags=["admin"],
+    )
+    async def discard_dlq_entry(entry_id: str) -> dict[str, Any]:
+        src = _dlq_source()
+        if src is None:
+            raise HTTPException(status_code=503, detail="DLQ not available")
+        row = await src.get_dlq(entry_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="DLQ entry not found")
+        await src.update_dlq_status(entry_id, "discarded")
+        return {"status": "discarded", "entry_id": entry_id}
 
     @app.post(
         "/v1/incidents/{incident_id}/resolve",

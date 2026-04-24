@@ -77,6 +77,26 @@ class Storage(ABC):
     @abstractmethod
     async def count_events(self) -> int: ...
 
+    # ── Dead-letter queue ──────────────────────────────────────────
+
+    @abstractmethod
+    async def save_dlq(self, entry: Any) -> None:
+        """Persist a DLQEntry (see agentic_defender.dlq)."""
+
+    @abstractmethod
+    async def list_dlq(
+        self, status: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]: ...
+
+    @abstractmethod
+    async def get_dlq(self, entry_id: str) -> dict[str, Any] | None: ...
+
+    @abstractmethod
+    async def update_dlq_status(self, entry_id: str, status: str) -> None: ...
+
+    @abstractmethod
+    async def count_dlq(self, status: str | None = None) -> int: ...
+
 
 # ──────────────────────────────── SQLite impl ────────────────────────────────
 
@@ -105,6 +125,20 @@ CREATE TABLE IF NOT EXISTS incidents (
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status);
 CREATE INDEX IF NOT EXISTS idx_incidents_score ON incidents(risk_score);
+
+CREATE TABLE IF NOT EXISTS dlq (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    handler TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    exc_type TEXT NOT NULL,
+    exc_message TEXT NOT NULL,
+    traceback TEXT DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending'
+);
+CREATE INDEX IF NOT EXISTS idx_dlq_status ON dlq(status);
+CREATE INDEX IF NOT EXISTS idx_dlq_created ON dlq(created_at);
 """
 
 
@@ -289,3 +323,88 @@ class SQLiteStorage(Storage):
         row = await cursor.fetchone()
         await cursor.close()
         return int(row[0]) if row else 0
+
+    # ── Dead-letter queue ──────────────────────────────────────────
+
+    async def save_dlq(self, entry: Any) -> None:
+        db = self._require()
+        row = entry.to_row() if hasattr(entry, "to_row") else dict(entry)
+        await db.execute(
+            "INSERT INTO dlq "
+            "(id, created_at, handler, event_json, exc_type, exc_message, "
+            " traceback, attempts, status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                row["id"],
+                row["created_at"],
+                row["handler"],
+                row["event_json"],
+                row["exc_type"],
+                row["exc_message"],
+                row.get("traceback", ""),
+                int(row.get("attempts", 1)),
+                row.get("status", "pending"),
+            ),
+        )
+        await db.commit()
+
+    async def list_dlq(
+        self, status: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        db = self._require()
+        sql = "SELECT * FROM dlq"
+        params: list[Any] = []
+        if status:
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(int(limit))
+        cursor = await db.execute(sql, params)
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [self._dlq_row_to_api(dict(r)) for r in rows]
+
+    async def get_dlq(self, entry_id: str) -> dict[str, Any] | None:
+        db = self._require()
+        cursor = await db.execute("SELECT * FROM dlq WHERE id = ?", (entry_id,))
+        row = await cursor.fetchone()
+        await cursor.close()
+        return self._dlq_row_to_api(dict(row)) if row else None
+
+    async def update_dlq_status(self, entry_id: str, status: str) -> None:
+        db = self._require()
+        await db.execute(
+            "UPDATE dlq SET status = ? WHERE id = ?", (status, entry_id)
+        )
+        await db.commit()
+
+    async def count_dlq(self, status: str | None = None) -> int:
+        db = self._require()
+        if status:
+            cursor = await db.execute(
+                "SELECT COUNT(*) FROM dlq WHERE status = ?", (status,)
+            )
+        else:
+            cursor = await db.execute("SELECT COUNT(*) FROM dlq")
+        row = await cursor.fetchone()
+        await cursor.close()
+        return int(row[0]) if row else 0
+
+    @staticmethod
+    def _dlq_row_to_api(r: dict[str, Any]) -> dict[str, Any]:
+        """Deserialise event_json → event, keep shape identical to InMemoryDLQ."""
+        try:
+            event = json.loads(r.get("event_json") or "{}")
+        except Exception:
+            event = {}
+        return {
+            "id": r.get("id"),
+            "created_at": r.get("created_at"),
+            "handler": r.get("handler"),
+            "event": event,
+            "exc_type": r.get("exc_type"),
+            "exc_message": r.get("exc_message"),
+            "traceback": r.get("traceback", ""),
+            "attempts": r.get("attempts", 1),
+            "status": r.get("status", "pending"),
+        }
