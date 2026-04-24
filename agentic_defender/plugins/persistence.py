@@ -5,11 +5,10 @@ Default: SQLite file at ./defender.db. Override via config or env.
 
 from __future__ import annotations
 
-import os
-
+from ..backends import make_storage
 from ..event_bus import SecurityEvent
 from ..plugin import DefenderPlugin, PluginPhase, registry
-from ..storage import SQLiteStorage, Storage
+from ..storage import Storage
 
 
 @registry.register
@@ -18,15 +17,17 @@ class PersistencePlugin(DefenderPlugin):
     phase = PluginPhase.ANALYSE  # runs early — wants to see everything
 
     async def setup(self) -> None:
-        db_path = self.config.get("db_path") or os.environ.get(
-            "DEFENDER_DB_PATH", "defender.db"
-        )
-        self._storage: Storage = SQLiteStorage(path=db_path)
+        # Delegate backend selection (SQLite / Postgres / ...) to the factory.
+        # Plugin config keys: backend, dsn, db_path, pool_min_size, pool_max_size.
+        self._storage: Storage = make_storage(self.config)
         await self._storage.connect()
 
         # Capture everything
         self.bus.subscribe_all(self.handle_event)
-        self.logger.info("Persisting events and incidents to %s", db_path)
+        self.logger.info(
+            "Persisting events and incidents via %s",
+            type(self._storage).__name__,
+        )
 
     async def teardown(self) -> None:
         await self._storage.close()

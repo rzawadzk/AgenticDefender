@@ -5,3 +5,8 @@ pydantic>=2.6
 aiosqlite>=0.20
 aiohttp>=3.9
 python-json-logger>=2.0
+
+# Optional HA backends — loaded only when STORAGE_BACKEND=postgres or
+# EVENT_BUS_BACKEND=redis. Drop them if you're running single-node.
+asyncpg>=0.29
+redis>=5.0
