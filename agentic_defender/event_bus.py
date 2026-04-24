@@ -56,6 +56,14 @@ class EventBus:
         self._global_subscribers: list[EventHandler] = []
         self._event_log: list[SecurityEvent] = []
         self._max_log_size = 10_000
+        # Optional dead-letter sink — set via attach_dlq(). When a handler
+        # raises we build a DLQEntry and hand it off, so events are never
+        # silently dropped on handler failure.
+        self._dlq_sink: Any = None
+
+    def attach_dlq(self, sink: Any) -> None:
+        """Plug in anything with an async ``save_dlq(entry)`` method."""
+        self._dlq_sink = sink
 
     def subscribe(self, event_type: str, handler: EventHandler) -> None:
         """Subscribe to a specific event type."""
@@ -96,6 +104,23 @@ class EventBus:
                     type(result).__name__,
                     result,
                 )
+                await self._send_to_dlq(handler, event, result)
+
+    async def _send_to_dlq(
+        self, handler: EventHandler, event: SecurityEvent, exc: BaseException
+    ) -> None:
+        """Best-effort: stash a failed handler invocation in the DLQ sink."""
+        if self._dlq_sink is None:
+            return
+        try:
+            # Import lazily to avoid a cycle (dlq imports event_bus for types)
+            from .dlq import make_entry
+
+            entry = make_entry(handler=handler, event=event, exc=exc)
+            await self._dlq_sink.save_dlq(entry)
+        except Exception as dlq_exc:  # noqa: BLE001
+            # If the DLQ itself is broken, log loudly but don't crash the bus
+            logger.error("DLQ write failed: %s", dlq_exc)
 
     def get_recent_events(
         self, n: int = 50, severity: Severity | None = None
